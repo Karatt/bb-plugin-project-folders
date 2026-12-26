@@ -1,3 +1,4 @@
+import { setBounded } from "../../models/bounded-map";
 import { makeFileLedger } from "../../models/file-ledger";
 import {
   fileIdentity,
@@ -6,6 +7,7 @@ import {
   removeFileTabs,
   type SharedFileTab,
 } from "../../models/file-tabs";
+import { makeTabHistory } from "../../models/tab-history";
 import type {
   SharedFilesRepository,
   SharedFilesTabSnapshot,
@@ -27,23 +29,33 @@ export interface SharedFilesChangedInput extends SharedFilesSyncInput {
   added: string[];
   removed: string[];
   visible: string[];
-  ageMs: number;
+  base: number;
+  paneId: string;
 }
 
 export interface SharedFilesSyncResult {
   synced: boolean;
+  version: number;
 }
 
 interface SharedFilesServiceOptions {
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
+  /** Tells every pane that a project has a newer version. */
+  announce?: (projectId: string, version: number) => void;
 }
 
 const defaultSleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
 const WRITE_RETRIES = 3;
 const CONCURRENCY = 6;
-const REMEMBERED_KEYS_PER_THREAD = 500;
+/** Well above the 200 files one pull can copy, so unreported marks survive. */
+const MARK_LIMIT = 500;
+
+/** What this service last did to a file in a chat; its pane will report it back. */
+type Mark =
+  | { state: "open"; tabId: string; version: number }
+  | { state: "closed" };
 
 function isRevisionConflict(error: unknown): boolean {
   const row = error as {
@@ -72,30 +84,34 @@ export function makeSharedFilesService(
   const now = options.now ?? Date.now;
   const projectQueues = new Map<string, Promise<void>>();
   const ledgers = new Map<string, ReturnType<typeof makeFileLedger>>();
-  const remembered = new Map<
-    string,
-    { projectId: string; keys: Map<string, string> }
-  >();
-  /** What this service last did to a file in a chat: the pane will report it back. */
-  const echoes = new Map<string, Map<string, "open" | "closed">>();
+  const history = makeTabHistory();
+  const marksByThread = new Map<string, Map<string, Mark>>();
 
   function ledgerFor(projectId: string) {
     let ledger = ledgers.get(projectId);
     if (!ledger) {
-      ledger = makeFileLedger();
+      ledger = makeFileLedger(now);
       ledgers.set(projectId, ledger);
     }
     return ledger;
   }
 
-  function echoesFor(threadId: string) {
-    let marks = echoes.get(threadId);
+  function marksFor(threadId: string) {
+    let marks = marksByThread.get(threadId);
     if (!marks) {
       marks = new Map();
-      echoes.set(threadId, marks);
+      marksByThread.set(threadId, marks);
     }
     return marks;
   }
+
+  const announce = (projectId: string) =>
+    options.announce?.(projectId, ledgerFor(projectId).version());
+
+  const result = (projectId: string, synced: boolean) => ({
+    synced,
+    version: ledgerFor(projectId).version(),
+  });
 
   async function serialized<T>(
     projectId: string,
@@ -116,44 +132,58 @@ export function makeSharedFilesService(
     return run;
   }
 
-  const keysOf = (projectId: string, tabs: readonly SharedFileTab[]) =>
-    new Set(
-      tabs.flatMap((tab) => {
-        const identity = fileIdentity(tab, projectId);
-        return identity ? [identityKey(identity)] : [];
-      }),
-    );
+  const keyOf = (projectId: string, tab: SharedFileTab) => {
+    const identity = fileIdentity(tab, projectId);
+    return identity ? identityKey(identity) : null;
+  };
 
-  function remember(
+  /** File key → id of the first tab showing it. */
+  const filesIn = (projectId: string, tabs: readonly SharedFileTab[]) => {
+    const files = new Map<string, string>();
+    for (const tab of tabs) {
+      const key = keyOf(projectId, tab);
+      if (key && !files.has(key)) files.set(key, tab.id);
+    }
+    return files;
+  };
+
+  function mark(
     projectId: string,
     threadId: string,
-    tabs: readonly SharedFileTab[],
+    before: ReadonlyMap<string, string>,
+    after: ReadonlyMap<string, string>,
   ) {
-    let entry = remembered.get(threadId);
-    if (!entry || entry.projectId !== projectId) {
-      entry = { projectId, keys: new Map() };
-      remembered.set(threadId, entry);
+    const marks = marksFor(threadId);
+    for (const [key, tabId] of after) {
+      if (before.has(key)) continue;
+      const version = ledgerFor(projectId).tick();
+      setBounded(marks, key, { state: "open", tabId, version }, MARK_LIMIT);
     }
-    const cache = entry.keys;
-    for (const tab of tabs) {
-      const identity = fileIdentity(tab, projectId);
-      cache.delete(tab.id);
-      if (identity) cache.set(tab.id, identityKey(identity));
-    }
-    while (cache.size > REMEMBERED_KEYS_PER_THREAD) {
-      const oldest = cache.keys().next().value;
-      if (oldest === undefined) break;
-      cache.delete(oldest);
+    for (const key of before.keys()) {
+      if (!after.has(key)) {
+        setBounded(marks, key, { state: "closed" }, MARK_LIMIT);
+      }
     }
   }
 
-  function activeRows(
-    rows: readonly SharedFilesThreadRow[],
+  /** Drops what is remembered about a chat that left the project. */
+  function forget(projectId: string, threadId: string) {
+    if (history.projectOf(threadId) !== projectId) return;
+    history.forget(threadId);
+    marksByThread.delete(threadId);
+  }
+
+  async function activeRows(
     projectId: string,
-  ): SharedFilesThreadRow[] {
-    return rows.filter(
+  ): Promise<SharedFilesThreadRow[]> {
+    // Taken before the list, which may miss a chat first seen meanwhile.
+    const known = history.threadsOf(projectId);
+    const rows = (await repository.listThreads(projectId)).filter(
       (row) => row.projectId === projectId && row.archivedAt === null,
     );
+    const active = new Set(rows.map((row) => row.id));
+    for (const id of known) if (!active.has(id)) forget(projectId, id);
+    return rows;
   }
 
   async function freshActiveRow(
@@ -161,11 +191,11 @@ export function makeSharedFilesService(
     threadId: string,
   ): Promise<SharedFilesThreadRow | null> {
     const row = await repository.getThread(threadId);
-    return row &&
-      row.projectId === projectId &&
-      row.archivedAt === null
-      ? row
-      : null;
+    if (row && row.projectId === projectId && row.archivedAt === null) {
+      return row;
+    }
+    forget(projectId, threadId);
+    return null;
   }
 
   async function visitRows(
@@ -202,7 +232,7 @@ export function makeSharedFilesService(
       const fresh = await freshActiveRow(projectId, row.id);
       if (!fresh) return null;
       const snapshot = await repository.getTabs(row.id);
-      remember(projectId, row.id, snapshot.tabs);
+      history.observe(projectId, row.id, snapshot);
       const next = change(snapshot.tabs, fresh.environmentId);
       if (next === snapshot.tabs) return snapshot;
       try {
@@ -213,12 +243,14 @@ export function makeSharedFilesService(
           expectedRevision: snapshot.revision,
           tabs: next,
         });
-        remember(projectId, row.id, updated.tabs);
-        const before = keysOf(projectId, snapshot.tabs);
-        const after = keysOf(projectId, next);
-        const marks = echoesFor(row.id);
-        for (const key of after) if (!before.has(key)) marks.set(key, "open");
-        for (const key of before) if (!after.has(key)) marks.set(key, "closed");
+        history.observe(projectId, row.id, updated);
+        mark(
+          projectId,
+          row.id,
+          filesIn(projectId, snapshot.tabs),
+          filesIn(projectId, next),
+        );
+        announce(projectId);
         return updated;
       } catch (error) {
         if (attempt >= WRITE_RETRIES - 1 || !isRevisionConflict(error)) {
@@ -233,11 +265,18 @@ export function makeSharedFilesService(
   ): Promise<SharedFilesSyncResult> {
     return serialized(input.projectId, async () => {
       const current = await freshActiveRow(input.projectId, input.threadId);
-      if (!current) return { synced: false };
-      const rows = activeRows(
-        await repository.listThreads(input.projectId),
-        input.projectId,
-      );
+      if (!current) return result(input.projectId, false);
+      const rows = await activeRows(input.projectId);
+
+      // Every file this chat saved since the pull began. One that disappears
+      // was closed by its user, whose report still waits behind this pull.
+      const seen = new Set<string>();
+      const look = (tabs: readonly SharedFileTab[]) => {
+        for (const key of filesIn(input.projectId, tabs).keys()) seen.add(key);
+      };
+      const start = await repository.getTabs(current.id);
+      history.observe(input.projectId, current.id, start);
+      look(start.tabs);
 
       const incoming = new Map<string, SharedFileTab>();
       let failures = await visitRows(
@@ -245,47 +284,46 @@ export function makeSharedFilesService(
         async (row) => {
           if (!(await freshActiveRow(input.projectId, row.id))) return;
           const snapshot = await repository.getTabs(row.id);
-          remember(input.projectId, row.id, snapshot.tabs);
+          history.observe(input.projectId, row.id, snapshot);
           for (const tab of snapshot.tabs) {
             if (incoming.size >= 200) break;
-            const identity = fileIdentity(tab, input.projectId);
-            if (!identity) continue;
-            const key = identityKey(identity);
-            if (ledgerFor(input.projectId).isClosed(key, now())) continue;
+            const key = keyOf(input.projectId, tab);
+            if (!key) continue;
+            if (ledgerFor(input.projectId).recentlyClosed(key)) continue;
             if (!incoming.has(key)) incoming.set(key, tab);
           }
         },
       );
 
       try {
-        await modifyTabs(input.projectId, current, (tabs, environmentId) =>
-          mergeFileTabs(tabs, incoming.values(), input.projectId, environmentId),
-        );
+        await modifyTabs(input.projectId, current, (tabs, environmentId) => {
+          look(tabs);
+          const missing = Array.from(incoming).flatMap(([key, tab]) =>
+            seen.has(key) ? [] : [tab],
+          );
+          return mergeFileTabs(tabs, missing, input.projectId, environmentId);
+        });
       } catch {
         failures += 1;
       }
       if (failures > 0) {
         throw new Error(`shared file tab synchronization failed (${failures})`);
       }
-      return { synced: true };
+      return result(input.projectId, true);
     });
   }
 
   async function changed(
     input: SharedFilesChangedInput,
   ): Promise<SharedFilesSyncResult> {
-    // Before queueing: waiting for other panes must not make the action newer.
-    const at = now() - input.ageMs;
     return serialized(input.projectId, async () => {
       const current = await freshActiveRow(input.projectId, input.threadId);
-      if (!current) return { synced: false };
-      const rows = activeRows(
-        await repository.listThreads(input.projectId),
-        input.projectId,
-      );
+      if (!current) return result(input.projectId, false);
+      const rows = await activeRows(input.projectId);
 
       const addedIds = new Set(input.added);
       let snapshot = await repository.getTabs(current.id);
+      history.observe(input.projectId, current.id, snapshot);
       for (const delay of [80, 220, 500]) {
         const ids = new Set(snapshot.tabs.map((tab) => tab.id));
         const additionsSaved = input.added.every((id) => ids.has(id));
@@ -293,47 +331,67 @@ export function makeSharedFilesService(
         if (additionsSaved && removalsSaved) break;
         await sleep(delay);
         if (!(await freshActiveRow(input.projectId, current.id))) {
-          return { synced: false };
+          return result(input.projectId, false);
         }
         snapshot = await repository.getTabs(current.id);
+        history.observe(input.projectId, current.id, snapshot);
       }
       if (!(await freshActiveRow(input.projectId, current.id))) {
-        return { synced: false };
+        return result(input.projectId, false);
       }
-      remember(input.projectId, current.id, snapshot.tabs);
-
       const ledger = ledgerFor(input.projectId);
-      const marks = echoesFor(current.id);
-      // A viewer switch removes one representation and opens another for the
-      // same file. A file still in BB's saved revision is not closed.
-      const live = keysOf(input.projectId, snapshot.tabs);
+      const marks = marksFor(current.id);
       const closedKeys = new Set<string>();
+      /** Files to drop from this chat, because a close outranks its tab. */
+      const staleKeys = new Set<string>();
+
       for (const id of input.removed) {
-        // Without a remembered file and revision the close stays in this chat.
-        const key = remembered.get(current.id)?.keys.get(id);
-        if (!key || live.has(key) || marks.get(key) === "closed") continue;
+        // Without a certain file and revision the close stays in this chat.
+        const key = history.closedFile(current.id, id);
+        if (!key) continue;
+        const mark = marks.get(key);
+        const live = snapshot.tabs.filter(
+          (tab) => keyOf(input.projectId, tab) === key,
+        );
+        // Our copy landed after the user closed the file, so the close stands.
+        const copiedSince =
+          live.length > 0 &&
+          mark?.state === "open" &&
+          mark.version > input.base &&
+          live.every((tab) => tab.id === mark.tabId);
+        // Otherwise a saved tab means a viewer switch, not a close.
+        if (live.length > 0 && !copiedSince) continue;
+        if (mark?.state === "closed") continue;
         marks.delete(key);
-        if (ledger.record(key, "closed", at, current.id, now())) {
+        if (ledger.record(key, "closed", input.base, input.paneId)) {
           closedKeys.add(key);
         }
+        if (copiedSince && ledger.latest(key)?.state === "closed") {
+          staleKeys.add(key);
+        }
       }
 
-      const staleKeys = new Set<string>();
       const opened = snapshot.tabs.filter((tab) => {
         if (!addedIds.has(tab.id)) return false;
-        const identity = fileIdentity(tab, input.projectId);
-        if (!identity) return false;
-        const key = identityKey(identity);
-        if (marks.get(key) === "open") {
+        const key = keyOf(input.projectId, tab);
+        if (!key || staleKeys.has(key)) return false;
+        const mark = marks.get(key);
+        if (mark?.state === "open" && mark.tabId === tab.id) {
           // Our own copy, not a user action; drop it if the file closed since.
-          if (ledger.isClosed(key, now())) staleKeys.add(key);
+          const latest = ledger.latest(key);
+          if (latest?.state === "closed" && latest.version > mark.version) {
+            staleKeys.add(key);
+          }
           return false;
         }
-        marks.delete(key);
-        if (ledger.record(key, "open", at, current.id, now())) return true;
-        if (ledger.isClosed(key, now())) staleKeys.add(key);
+        if (ledger.record(key, "open", input.base, input.paneId)) {
+          marks.delete(key);
+          return true;
+        }
+        if (ledger.latest(key)?.state === "closed") staleKeys.add(key);
         return false;
       });
+      if (closedKeys.size > 0 || opened.length > 0) announce(input.projectId);
 
       let failures = 0;
       if (opened.length > 0) {
@@ -370,22 +428,29 @@ export function makeSharedFilesService(
       if (failures > 0) {
         throw new Error(`shared file tab synchronization failed (${failures})`);
       }
-      return { synced: true };
+      return result(input.projectId, true);
     });
   }
 
-  /**
-   * BB keeps a tab's id when it switches to another revision, and panes cannot
-   * see that. Re-reading saved tabs keeps the remembered revision current.
-   */
+  async function watch(
+    input: SharedFilesSyncInput,
+  ): Promise<SharedFilesSyncResult> {
+    const current = await freshActiveRow(input.projectId, input.threadId);
+    if (!current) return result(input.projectId, false);
+    const snapshot = await repository.getTabs(current.id);
+    history.observe(input.projectId, current.id, snapshot);
+    return result(input.projectId, true);
+  }
+
+  /** Reads a chat's tabs after each save, so its history has no gaps. */
   async function refresh(threadId: string): Promise<void> {
-    const projectId = remembered.get(threadId)?.projectId;
+    const projectId = history.projectOf(threadId);
     if (!projectId) return;
     const snapshot = await repository.getTabs(threadId);
-    if (remembered.get(threadId)?.projectId === projectId) {
-      remember(projectId, threadId, snapshot.tabs);
+    if (history.projectOf(threadId) === projectId) {
+      history.observe(projectId, threadId, snapshot);
     }
   }
 
-  return { pull, changed, refresh };
+  return { watch, pull, changed, refresh };
 }

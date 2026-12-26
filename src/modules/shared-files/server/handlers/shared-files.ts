@@ -7,6 +7,7 @@ import type {
 } from "../services/shared-files";
 
 interface SharedFilesServiceLike {
+  watch(input: SharedFilesSyncInput): Promise<SharedFilesSyncResult>;
   pull(input: SharedFilesSyncInput): Promise<SharedFilesSyncResult>;
   changed(input: SharedFilesChangedInput): Promise<SharedFilesSyncResult>;
 }
@@ -28,6 +29,8 @@ async function guarded<T>(operation: () => Promise<T>): Promise<T> {
 /** RPC boundary: every synchronization failure reaching the UI is catalogued. */
 export function sharedFilesHandlers(service: SharedFilesServiceLike) {
   return {
+    project_file_tabs_watch: (input: SharedFilesSyncInput) =>
+      guarded(() => service.watch(input)),
     project_file_tabs_pull: (input: SharedFilesSyncInput) =>
       guarded(() => service.pull(input)),
     project_file_tabs_changed: (input: SharedFilesChangedInput) =>

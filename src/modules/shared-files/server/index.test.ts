@@ -14,18 +14,22 @@ it("listens for tab changes only once the feature is used, until disposed", asyn
     environmentId: "env",
     archivedAt: null,
   };
+  const publish = vi.fn();
   const get = vi.fn(async () => ({ revision: 1, tabs: [] }));
-  const module = createSharedFilesModule({
-    threads: {
-      get: async () => row,
-      list: async () => [row],
-      tabs: { get, update: async () => ({ revision: 2, tabs: [] }) },
+  const module = createSharedFilesModule(
+    {
+      threads: {
+        get: async () => row,
+        list: async () => [row],
+        tabs: { get, update: async () => ({ revision: 2, tabs: [] }) },
+      },
+      subscribe,
     },
-    subscribe,
-  });
+    publish,
+  );
   expect(subscribe).not.toHaveBeenCalled();
   const input = { projectId: "project", threadId: "here" };
-  await module.handlers.project_file_tabs_pull(input);
+  await module.handlers.project_file_tabs_watch(input);
   await module.handlers.project_file_tabs_pull(input);
   expect(subscribe).toHaveBeenCalledTimes(1);
   get.mockClear();

@@ -1,3 +1,4 @@
+import { SHARED_FILES_CHANNEL } from "../contract";
 import { makeThreadTabsRepository } from "./repositories/thread-tabs";
 import { sharedFilesHandlers } from "./handlers/shared-files";
 import { makeSharedFilesService } from "./services/shared-files";
@@ -21,8 +22,20 @@ interface SdkLike {
 }
 
 /** Public server assembly for the module; server.ts wires only this entry point. */
-export function createSharedFilesModule(sdk: SdkLike) {
-  const service = makeSharedFilesService(makeThreadTabsRepository(sdk.threads));
+export function createSharedFilesModule(
+  sdk: SdkLike,
+  publish: (
+    channel: string,
+    payload: { projectId: string; version: number },
+  ) => void,
+) {
+  const service = makeSharedFilesService(
+    makeThreadTabsRepository(sdk.threads),
+    {
+      announce: (projectId, version) =>
+        publish(SHARED_FILES_CHANNEL, { projectId, version }),
+    },
+  );
   let unsubscribe: (() => void) | undefined;
   // From the first request on: with the setting off nothing listens.
   function listen() {
@@ -30,13 +43,17 @@ export function createSharedFilesModule(sdk: SdkLike) {
       event: "thread:changed",
       callback: ({ id, changes }) => {
         if (!id || !changes.includes("tabs-changed")) return;
-        // Only keeps remembered revisions current; every write re-reads the tabs.
+        // Only follows revisions; every write re-reads the tabs.
         service.refresh(id).catch(() => undefined);
       },
     });
   }
   return {
     handlers: sharedFilesHandlers({
+      watch: (input) => {
+        listen();
+        return service.watch(input);
+      },
       pull: (input) => {
         listen();
         return service.pull(input);

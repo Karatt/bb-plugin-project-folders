@@ -50,7 +50,7 @@ const info: SharedFileTab = { kind: "thread-info", id: "info" };
 function setup(input: {
   rows: SharedFilesThreadRow[];
   tabs: Record<string, SharedFileTab[]>;
-  now?: () => number;
+  announce?: (projectId: string, version: number) => void;
 }) {
   const tabs = structuredClone(input.tabs);
   const revisions = new Map<string, number>();
@@ -82,10 +82,15 @@ function setup(input: {
     repository,
     service: makeSharedFilesService(repository, {
       sleep: async () => {},
-      ...(input.now ? { now: input.now } : {}),
+      ...(input.announce ? { announce: input.announce } : {}),
     }),
     tabs,
     update,
+    /** A client saves its tabs: BB raises the revision by one. */
+    save(threadId: string, next: SharedFileTab[]) {
+      revisions.set(threadId, (revisions.get(threadId) ?? 1) + 1);
+      tabs[threadId] = next;
+    },
   };
 }
 
@@ -171,7 +176,8 @@ it("does not read or write tabs when the current chat is archived", async () => 
     added: [],
     removed: ["shared"],
     visible: [],
-    ageMs: 0,
+    base: 0,
+    paneId: "pane",
   });
   expect(get).not.toHaveBeenCalled();
   expect(update).not.toHaveBeenCalled();
@@ -198,7 +204,8 @@ it("copies a newly opened file only to visible active panes", async () => {
     added: ["new"],
     removed: [],
     visible: ["visible", "archived"],
-    ageMs: 0,
+    base: 0,
+    paneId: "pane",
   });
   expect(tabs.visible?.map((tab) => tab.id)).toEqual(["info", "new"]);
   expect(tabs["not-visible"]?.map((tab) => tab.id)).toEqual(["info"]);
@@ -206,7 +213,7 @@ it("copies a newly opened file only to visible active panes", async () => {
 });
 
 it("closes a shared file project-wide even when its pane is no longer visible", async () => {
-  const { service, tabs } = setup({
+  const { service, tabs, save } = setup({
     rows: [row("here"), row("other"), row("third")],
     tabs: {
       here: [info, file("shared")],
@@ -215,14 +222,15 @@ it("closes a shared file project-wide even when its pane is no longer visible", 
     },
   });
   await service.pull({ projectId: "project", threadId: "here" });
-  tabs.here = [info];
+  save("here", [info]);
   await service.changed({
     projectId: "project",
     threadId: "here",
     added: [],
     removed: ["shared"],
     visible: [],
-    ageMs: 0,
+    base: 0,
+    paneId: "pane",
   });
   expect(tabs.other?.map((tab) => tab.id)).toEqual(["info"]);
   expect(tabs.third?.map((tab) => tab.id)).toEqual(["info"]);
@@ -232,7 +240,7 @@ it("closes the matching native file when a viewer representation is closed", asy
   const viewer = sameFileViewer("viewer", "shared");
   const native = file("native", "env-one");
   native.path = "docs/shared.md";
-  const { service, tabs } = setup({
+  const { service, tabs, save } = setup({
     rows: [row("here"), row("other")],
     tabs: {
       here: [info, viewer],
@@ -245,17 +253,19 @@ it("closes the matching native file when a viewer representation is closed", asy
     added: ["viewer"],
     removed: [],
     visible: ["other"],
-    ageMs: 0,
+    base: 0,
+    paneId: "pane",
   });
   expect(tabs.other?.map((tab) => tab.id)).toEqual(["info", "native"]);
-  tabs.here = [info];
+  save("here", [info]);
   await service.changed({
     projectId: "project",
     threadId: "here",
     added: [],
     removed: ["viewer"],
     visible: [],
-    ageMs: 0,
+    base: 0,
+    paneId: "pane",
   });
   expect(tabs.other?.map((tab) => tab.id)).toEqual(["info"]);
 });
@@ -297,7 +307,8 @@ it("serializes pulls and closes so a stale pull cannot resurrect a closed tab", 
     added: [],
     removed: ["shared"],
     visible: [],
-    ageMs: 0,
+    base: 0,
+    paneId: "pane",
   });
   releaseSourceRead();
   await Promise.all([pulling, closing]);
@@ -336,7 +347,8 @@ it("rechecks an archived destination immediately before writing", async () => {
     added: ["new"],
     removed: [],
     visible: ["target"],
-    ageMs: 0,
+    base: 0,
+    paneId: "pane",
   });
   expect(update).not.toHaveBeenCalled();
   expect(state.target?.map((tab) => tab.id)).toEqual(["info"]);
@@ -374,7 +386,8 @@ it("retries bb revision conflicts reported by thread_tabs_conflict", async () =>
     added: ["new"],
     removed: [],
     visible: ["target"],
-    ageMs: 0,
+    base: 0,
+    paneId: "pane",
   });
   expect(update).toHaveBeenCalledTimes(2);
   expect(state.target?.map((tab) => tab.id)).toEqual(["info", "new"]);
@@ -382,138 +395,258 @@ it("retries bb revision conflicts reported by thread_tabs_conflict", async () =>
 
 const report = (
   threadId: string,
-  change: { added?: string[]; removed?: string[]; visible?: string[]; ageMs?: number },
+  change: {
+    added?: string[];
+    removed?: string[];
+    visible?: string[];
+    base?: number;
+  },
 ) => ({
   projectId: "project",
   threadId,
   added: [],
   removed: [],
   visible: [],
-  ageMs: 0,
+  base: 0,
+  paneId: `pane-${threadId}`,
   ...change,
 });
+const at = (threadId: string) => ({ projectId: "project", threadId });
 const ids = (tabs: SharedFileTab[] | undefined) => tabs?.map((tab) => tab.id);
+const head = { ...file("shared"), source: { kind: "head" } };
 
-it("drops a closed tab that a stale pane saves and reports again", async () => {
-  let time = 1_000_000;
-  const { service, tabs } = setup({
-    now: () => time,
-    rows: [row("here"), row("stale"), row("third")],
-    tabs: { here: [info, file("shared")], stale: [info], third: [info] },
+/** Runs `action` once, right before the matching read of a chat's tabs. */
+function beforeRead(
+  repository: SharedFilesRepository,
+  threadId: string,
+  count: number,
+  action: () => void,
+) {
+  const read = repository.getTabs;
+  let reads = 0;
+  repository.getTabs = async (id) => {
+    if (id === threadId && ++reads === count) action();
+    return read(id);
+  };
+}
+
+it("keeps a file closed in the receiving chat while a pull is running", async () => {
+  const { service, tabs, save, repository, update } = setup({
+    rows: [row("a"), row("b")],
+    tabs: { a: [info, file("shared")], b: [info, file("shared")] },
   });
-  await service.pull({ projectId: "project", threadId: "here" });
-  tabs.here = [info];
-  await service.changed(report("here", { removed: ["shared"] }));
-  // The other pane opened it five seconds before the close; its report is late.
-  time += 1_000;
-  tabs.stale = [info, file("shared")];
+  const { version: base } = await service.watch(at("a"));
+  // A's first read starts the pull; B is read next, then A again to merge.
+  beforeRead(repository, "a", 2, () => save("a", [info]));
+  await service.pull(at("a"));
+  expect(ids(tabs.a)).toEqual(["info"]);
+  expect(update).not.toHaveBeenCalled();
+  await service.changed(report("a", { removed: ["shared"], base }));
+  expect(ids(tabs.a)).toEqual(["info"]);
+  expect(ids(tabs.b)).toEqual(["info"]);
+});
+
+it("keeps a file closed in the receiving chat when the pull retries its write", async () => {
+  const { service, tabs, save, repository, update } = setup({
+    rows: [row("a"), row("b")],
+    tabs: {
+      a: [info, file("shared")],
+      b: [info, file("shared"), file("other")],
+    },
+  });
+  const { version: base } = await service.watch(at("a"));
+  const write = update.getMockImplementation()!;
+  update.mockImplementationOnce(async () => {
+    save("a", [info]);
+    throw Object.assign(new Error("conflict"), { code: "thread_tabs_conflict" });
+  });
+  update.mockImplementation(write);
+  await service.pull(at("a"));
+  expect(repository.updateTabs).toHaveBeenCalledTimes(2);
+  expect(ids(tabs.a)).toEqual(["info", "other"]);
+  await service.changed(report("a", { removed: ["shared"], base }));
+  expect(ids(tabs.a)).toEqual(["info", "other"]);
+  expect(ids(tabs.b)).toEqual(["info", "other"]);
+});
+
+it("lets a close stand when a pull that began after it copied the file back", async () => {
+  const { service, tabs, save } = setup({
+    rows: [row("a"), row("b")],
+    tabs: { a: [info, file("shared")], b: [info, file("shared")] },
+  });
+  const { version: base } = await service.watch(at("a"));
+  // The close is saved, but its report waits behind the pull in A's pane.
+  save("a", [info]);
+  await service.pull(at("a"));
+  expect(ids(tabs.a)).toEqual(["info", "shared"]);
+  await service.changed(report("a", { removed: ["shared"], base }));
+  expect(ids(tabs.a)).toEqual(["info"]);
+  expect(ids(tabs.b)).toEqual(["info"]);
+  await service.changed(report("a", { added: ["shared"], base }));
+  expect(ids(tabs.b)).toEqual(["info"]);
+});
+
+it("rejects an add made before a close, however late it is saved and sent", async () => {
+  const { service, tabs, save } = setup({
+    rows: [row("a"), row("b"), row("c")],
+    tabs: { a: [info, file("shared")], b: [info], c: [info] },
+  });
+  const a = await service.watch(at("a"));
+  const b = await service.watch(at("b"));
+  // B opens the file now, knowing version b; its save and report hang.
+  save("a", [info]);
+  await service.changed(report("a", { removed: ["shared"], base: a.version }));
+  save("b", [info, file("shared")]);
   await service.changed(
-    report("stale", { added: ["shared"], visible: ["here", "third"], ageMs: 5_000 }),
+    report("b", { added: ["shared"], visible: ["a", "c"], base: b.version }),
   );
-  expect(ids(tabs.stale)).toEqual(["info"]);
-  expect(ids(tabs.here)).toEqual(["info"]);
-  expect(ids(tabs.third)).toEqual(["info"]);
+  expect(ids(tabs.a)).toEqual(["info"]);
+  expect(ids(tabs.b)).toEqual(["info"]);
+  expect(ids(tabs.c)).toEqual(["info"]);
 });
 
 it("does not pull a closed file back from a chat that still saves it", async () => {
-  const { service, tabs } = setup({
-    rows: [row("here"), row("stale"), row("third")],
-    tabs: { here: [info, file("shared")], stale: [info], third: [info] },
+  const { service, tabs, save } = setup({
+    rows: [row("a"), row("stale"), row("c")],
+    tabs: { a: [info, file("shared")], stale: [info], c: [info] },
   });
-  await service.pull({ projectId: "project", threadId: "here" });
-  tabs.here = [info];
-  await service.changed(report("here", { removed: ["shared"] }));
-  tabs.stale = [info, file("shared")];
-  await service.pull({ projectId: "project", threadId: "third" });
-  expect(ids(tabs.third)).toEqual(["info"]);
+  await service.watch(at("a"));
+  save("a", [info]);
+  await service.changed(report("a", { removed: ["shared"] }));
+  save("stale", [info, file("shared")]);
+  await service.pull(at("c"));
+  expect(ids(tabs.c)).toEqual(["info"]);
 });
 
-it("lets another chat reopen a closed file", async () => {
-  let time = 1_000_000;
-  const { service, tabs } = setup({
-    now: () => time,
-    rows: [row("here"), row("other"), row("third")],
+it("lets a chat that knows about the close reopen the file", async () => {
+  const announce = vi.fn();
+  const { service, tabs, save } = setup({
+    announce,
+    rows: [row("a"), row("b"), row("c")],
     tabs: {
-      here: [info, file("shared")],
-      other: [info, file("shared")],
-      third: [info],
+      a: [info, file("shared")],
+      b: [info, file("shared")],
+      c: [info],
     },
   });
-  await service.pull({ projectId: "project", threadId: "here" });
-  tabs.here = [info];
-  await service.changed(report("here", { removed: ["shared"] }));
-  expect(ids(tabs.other)).toEqual(["info"]);
-  time += 1_000;
-  tabs.other = [info, file("shared")];
-  await service.changed(report("other", { added: ["shared"], visible: ["third"] }));
-  expect(ids(tabs.other)).toEqual(["info", "shared"]);
-  expect(ids(tabs.third)).toEqual(["info", "shared"]);
-  await service.pull({ projectId: "project", threadId: "here" });
-  expect(ids(tabs.here)).toEqual(["info", "shared"]);
+  await service.watch(at("a"));
+  save("a", [info]);
+  await service.changed(report("a", { removed: ["shared"] }));
+  expect(ids(tabs.b)).toEqual(["info"]);
+  const base = announce.mock.lastCall![1] as number;
+  save("b", [info, file("shared")]);
+  await service.changed(
+    report("b", { added: ["shared"], visible: ["c"], base }),
+  );
+  expect(ids(tabs.b)).toEqual(["info", "shared"]);
+  expect(ids(tabs.c)).toEqual(["info", "shared"]);
+  await service.pull(at("a"));
+  expect(ids(tabs.a)).toEqual(["info", "shared"]);
 });
 
-it("does not take its own copies and closes for user actions", async () => {
-  let time = 1_000_000;
-  const { service, tabs } = setup({
-    now: () => time,
-    rows: [row("here"), row("other")],
-    tabs: { here: [info, file("shared")], other: [info] },
+it("lets one pane close and reopen a file before it hears back", async () => {
+  const { service, tabs, save } = setup({
+    rows: [row("a"), row("b")],
+    tabs: { a: [info, file("shared")], b: [info] },
   });
-  await service.pull({ projectId: "project", threadId: "other" });
-  await service.changed(report("other", { added: ["shared"] }));
-  // Closed before the copy's report, delivered after it: the close still wins.
-  await service.pull({ projectId: "project", threadId: "here" });
-  tabs.here = [info];
-  await service.changed(report("here", { removed: ["shared"], ageMs: 500 }));
-  expect(ids(tabs.other)).toEqual(["info"]);
-  // Reopened, then the other pane reports the close this service made there.
-  time += 1_000;
-  tabs.here = [info, file("shared")];
-  await service.changed(report("here", { added: ["shared"] }));
-  time += 1_000;
-  await service.changed(report("other", { removed: ["shared"] }));
-  expect(ids(tabs.here)).toEqual(["info", "shared"]);
+  const { version: base } = await service.watch(at("a"));
+  save("a", [info]);
+  await service.changed(report("a", { removed: ["shared"], base }));
+  save("a", [info, file("shared")]);
+  await service.changed(
+    report("a", { added: ["shared"], visible: ["b"], base }),
+  );
+  expect(ids(tabs.a)).toEqual(["info", "shared"]);
+  expect(ids(tabs.b)).toEqual(["info", "shared"]);
 });
 
-it("keeps the working-tree tab elsewhere when its git revision is closed", async () => {
-  const head = { ...file("shared"), source: { kind: "head" } };
-  const { service, tabs } = setup({
-    rows: [row("here"), row("other"), row("same-revision")],
+it("does not take the echo of its own close for a user's close", async () => {
+  const { service, tabs, save } = setup({
+    rows: [row("a"), row("b")],
+    tabs: { a: [info, file("shared")], b: [info, file("shared")] },
+  });
+  await service.watch(at("a"));
+  await service.watch(at("b"));
+  save("a", [info]);
+  await service.changed(report("a", { removed: ["shared"] }));
+  save("a", [info, file("shared")]);
+  const { version: base } = await service.changed(
+    report("a", { added: ["shared"] }),
+  );
+  await service.changed(report("b", { removed: ["shared"], base }));
+  expect(ids(tabs.a)).toEqual(["info", "shared"]);
+});
+
+it("closes the revision a tab held right before the close", async () => {
+  const { service, tabs, save } = setup({
+    rows: [row("a"), row("b"), row("c")],
     tabs: {
-      here: [info, file("shared")],
-      other: [info, file("shared")],
-      "same-revision": [info, head],
+      a: [info, file("shared")],
+      b: [info, file("shared")],
+      c: [info, head],
     },
   });
-  await service.pull({ projectId: "project", threadId: "here" });
-  tabs.here = [info, head];
-  await service.refresh("here");
-  tabs.here = [info];
-  await service.changed(report("here", { removed: ["shared"] }));
-  expect(tabs.other).toEqual([info, file("shared")]);
-  expect(tabs["same-revision"]).toEqual([info]);
+  await service.watch(at("a"));
+  save("a", [info, head]);
+  await service.refresh("a");
+  save("a", [info]);
+  await service.changed(report("a", { removed: ["shared"] }));
+  expect(tabs.b).toEqual([info, file("shared")]);
+  expect(tabs.c).toEqual([info]);
+});
+
+it("keeps a close local when the revision before it was never seen", async () => {
+  const { service, tabs, save, repository } = setup({
+    rows: [row("a"), row("b"), row("c")],
+    tabs: {
+      a: [info, file("shared")],
+      b: [info, file("shared")],
+      c: [info, head],
+    },
+  });
+  await service.watch(at("a"));
+  // The refresh for the switch to HEAD reads only after the close is saved.
+  save("a", [info, head]);
+  beforeRead(repository, "a", 1, () => save("a", [info]));
+  const refreshing = service.refresh("a");
+  await service.changed(report("a", { removed: ["shared"] }));
+  await refreshing;
+  expect(tabs.a).toEqual([info]);
+  expect(tabs.b).toEqual([info, file("shared")]);
+  expect(tabs.c).toEqual([info, head]);
+});
+
+it("ignores a refresh that answers with an older tab list", async () => {
+  const { service, tabs, save, repository } = setup({
+    rows: [row("a"), row("b")],
+    tabs: { a: [info, file("shared")], b: [info, file("shared")] },
+  });
+  await service.watch(at("a"));
+  save("a", [info, head]);
+  await service.refresh("a");
+  const read = repository.getTabs;
+  repository.getTabs = async () => ({
+    revision: 1,
+    tabs: [info, file("shared")],
+  });
+  await service.refresh("a");
+  repository.getTabs = read;
+  save("a", [info]);
+  await service.changed(report("a", { removed: ["shared"] }));
+  expect(tabs.b).toEqual([info, file("shared")]);
 });
 
 it("keeps other chats' tabs when a chat switches viewers", async () => {
-  const { service, tabs } = setup({
-    rows: [row("here"), row("other")],
-    tabs: { here: [info, file("shared")], other: [info, file("shared")] },
+  const { service, tabs, save } = setup({
+    rows: [row("a"), row("b")],
+    tabs: { a: [info, file("shared")], b: [info, file("shared")] },
   });
-  await service.pull({ projectId: "project", threadId: "here" });
-  tabs.here = [info, sameFileViewer("viewer", "shared")];
+  await service.watch(at("a"));
+  save("a", [info, sameFileViewer("viewer", "shared")]);
   await service.changed(
-    report("here", { added: ["viewer"], removed: ["shared"], visible: ["other"] }),
+    report("a", { added: ["viewer"], removed: ["shared"], visible: ["b"] }),
   );
-  expect(ids(tabs.other)).toEqual(["info", "shared"]);
-});
-
-it("does not close anything elsewhere without a known file and revision", async () => {
-  const { service, tabs } = setup({
-    rows: [row("here"), row("other")],
-    tabs: { here: [info], other: [info, file("shared")] },
-  });
-  await service.changed(report("here", { removed: ["shared"] }));
-  expect(ids(tabs.other)).toEqual(["info", "shared"]);
+  expect(ids(tabs.b)).toEqual(["info", "shared"]);
 });
 
 it("leaves attachments alone when they are opened or closed", async () => {
@@ -524,15 +657,35 @@ it("leaves attachments alone when they are opened or closed", async () => {
     name: "spec.pdf",
     path: "attachments/spec.pdf",
   };
-  const { service, tabs, update } = setup({
-    rows: [row("here"), row("other")],
-    tabs: { here: [info, attachment], other: [info] },
+  const { service, tabs, save, update } = setup({
+    rows: [row("a"), row("b")],
+    tabs: { a: [info], b: [info] },
   });
-  await service.changed(report("here", { added: ["attachment"], visible: ["other"] }));
-  expect(ids(tabs.other)).toEqual(["info"]);
-  tabs.other = [info, attachment];
-  tabs.here = [info];
-  await service.changed(report("here", { removed: ["attachment"] }));
-  expect(ids(tabs.other)).toEqual(["info", "attachment"]);
+  await service.watch(at("a"));
+  save("a", [info, attachment]);
+  await service.changed(
+    report("a", { added: ["attachment"], visible: ["b"] }),
+  );
+  expect(ids(tabs.b)).toEqual(["info"]);
+  save("b", [info, attachment]);
+  save("a", [info]);
+  await service.changed(report("a", { removed: ["attachment"] }));
+  expect(ids(tabs.b)).toEqual(["info", "attachment"]);
   expect(update).not.toHaveBeenCalled();
+});
+
+it("forgets a chat that was archived, even when another chat notices", async () => {
+  const rows = [row("a"), row("b")];
+  const { service, tabs, save } = setup({
+    rows,
+    tabs: { a: [info, file("shared")], b: [info, file("shared")] },
+  });
+  await service.watch(at("a"));
+  rows[0] = row("a", { archivedAt: 1 });
+  await service.pull(at("b"));
+  rows[0] = row("a");
+  // Nothing is followed until the chat asks again, so this close stays local.
+  save("a", [info]);
+  await service.changed(report("a", { removed: ["shared"] }));
+  expect(tabs.b).toEqual([info, file("shared")]);
 });

@@ -4,10 +4,11 @@ import { sharedFilesHandlers } from "./shared-files";
 
 it("translates synchronization failures through the error catalog", async () => {
   const handlers = sharedFilesHandlers({
+    watch: async () => ({ synced: true, version: 1 }),
     pull: async () => {
       throw new Error("database exploded");
     },
-    changed: async () => ({ synced: true }),
+    changed: async () => ({ synced: true, version: 1 }),
   });
   const failure = await handlers
     .project_file_tabs_pull({ projectId: "p", threadId: "t" })

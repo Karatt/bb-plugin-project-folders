@@ -13,7 +13,19 @@ const panelState = vi.hoisted(() => ({
   }[],
 }));
 const threadState = vi.hoisted(() => ({ archivedAt: null as number | null }));
+const link = vi.hoisted(() => ({
+  state: "connected",
+  signal: (_payload: unknown) => {},
+}));
 const rpcCalls = vi.hoisted(() => [] as { method: string; input: unknown }[]);
+
+// One object across renders, like BB's own client.
+const rpc = vi.hoisted(() => ({
+  call: async (method: string, input: unknown) => {
+    rpcCalls.push({ method, input });
+    return { synced: true, version: 5 };
+  },
+}));
 
 vi.mock("@get-bb/plugin-sdk/app", () => ({
   experimental_usePanelTabs: () => ({
@@ -25,12 +37,11 @@ vi.mock("@get-bb/plugin-sdk/app", () => ({
     threadState.archivedAt === null
       ? { status: "ready", thread: { archivedAt: null } }
       : { status: "ready", thread: { archivedAt: threadState.archivedAt } },
-  useRpc: () => ({
-    call: async (method: string, input: unknown) => {
-      rpcCalls.push({ method, input });
-      return { synced: true };
-    },
-  }),
+  useRealtime: (_channel: string, handler: (payload: unknown) => void) => {
+    link.signal = handler;
+  },
+  useRealtimeConnectionState: () => link.state,
+  useRpc: () => rpc,
 }));
 vi.mock("../../../../prefs-store", () => ({
   usePrefs: () => ({
@@ -65,6 +76,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   rpcCalls.length = 0;
+  link.state = "connected";
   panelState.open = true;
   panelState.tabs = [];
   threadState.archivedAt = null;
@@ -107,7 +119,8 @@ it("propagates the last file close even when bb hides the panel in the same upda
         added: [],
         removed: ["a"],
         visible: [],
-        ageMs: expect.any(Number),
+        base: 5,
+        paneId: expect.any(String),
       },
     });
   });
@@ -122,11 +135,12 @@ it("propagates the first file opened together with the panel", async () => {
   view.rerender(<SharedFiles {...props()} />);
   await waitFor(() => {
     expect(rpcCalls.map((call) => call.method)).toEqual([
+      "project_file_tabs_watch",
       "project_file_tabs_pull",
       "project_file_tabs_changed",
     ]);
   });
-  expect(rpcCalls[1]?.input).toMatchObject({
+  expect(rpcCalls[2]?.input).toMatchObject({
     added: ["first"],
     removed: [],
   });
@@ -159,4 +173,31 @@ it("pulls again when a closed panel is reopened", async () => {
       rpcCalls.filter((call) => call.method === "project_file_tabs_pull"),
     ).toHaveLength(2);
   });
+});
+
+it("sends the version it knew when it saw the change", async () => {
+  const view = render(<SharedFiles {...props()} />);
+  await waitFor(() => expect(rpcCalls).toHaveLength(2));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  link.signal({ projectId: "other", version: 90 });
+  link.signal({ projectId: "project", version: 9 });
+  panelState.tabs = [fileTab("a")];
+  view.rerender(<SharedFiles {...props()} />);
+  // Heard after the change, so it must not count as known.
+  link.signal({ projectId: "project", version: 12 });
+  await waitFor(() => expect(rpcCalls).toHaveLength(3));
+  expect(rpcCalls[2]?.input).toMatchObject({ added: ["a"], base: 9 });
+});
+
+it("asks for the version again after a reconnect", async () => {
+  panelState.open = false;
+  const watches = () =>
+    rpcCalls.filter((call) => call.method === "project_file_tabs_watch");
+  const view = render(<SharedFiles {...props()} />);
+  await waitFor(() => expect(watches()).toHaveLength(1));
+  link.state = "reconnecting";
+  view.rerender(<SharedFiles {...props()} />);
+  link.state = "connected";
+  view.rerender(<SharedFiles {...props()} />);
+  await waitFor(() => expect(watches()).toHaveLength(2));
 });

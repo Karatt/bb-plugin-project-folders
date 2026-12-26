@@ -2,17 +2,27 @@ import { useEffect, useRef } from "react";
 import {
   experimental_usePanelTabs,
   experimental_useThread,
+  useRealtime,
+  useRealtimeConnectionState,
   useRpc,
   type ExperimentalThreadHeaderRowProps,
 } from "@get-bb/plugin-sdk/app";
 import { usePrefs } from "../../../../prefs-store";
 import { hasRuntimeMember } from "../../../shared/ui/runtime";
 import { showPluginError } from "../../../shared/ui/notify";
-import type { sharedFilesRpc } from "../contract";
+import {
+  SHARED_FILES_CHANNEL,
+  sharedFilesSignal,
+  type sharedFilesRpc,
+} from "../contract";
 
 interface PaneState {
   keys: string[];
   pullRequested: boolean;
+  /** Identifies this mounted pane, whose reports reach the server in order. */
+  paneId: string;
+  /** The newest project version this pane has heard of. */
+  version: number;
   queue: Promise<void>;
 }
 
@@ -40,10 +50,15 @@ function isSharedPanelTab(tab: {
   return tab.detail.kind === "plugin" && isFileOpenerParams(tab.detail.params);
 }
 
-function enqueue(state: PaneState, task: () => Promise<unknown>) {
+function enqueue(
+  state: PaneState,
+  task: () => Promise<{ version: number }>,
+) {
   state.queue = state.queue
     .then(task)
-    .then(() => undefined)
+    .then(({ version }) => {
+      state.version = Math.max(state.version, version);
+    })
     .catch(showPluginError);
 }
 
@@ -79,9 +94,29 @@ function Panel({ project, id }: { project: string; id: string }) {
     stateRef.current = {
       keys: JSON.parse(signature) as string[],
       pullRequested: false,
+      // randomUUID needs https, which BB on a local network may not have.
+      paneId: `${Date.now()}-${Math.random()}`,
+      version: 0,
       queue: Promise.resolve(),
     };
   }
+
+  useRealtime(SHARED_FILES_CHANNEL, (payload) => {
+    const signal = sharedFilesSignal.safeParse(payload);
+    const state = stateRef.current;
+    if (!state || !signal.success || signal.data.projectId !== project) return;
+    state.version = Math.max(state.version, signal.data.version);
+  });
+
+  // On mount, and again after a reconnect, which can have missed signals.
+  const connected = useRealtimeConnectionState() === "connected";
+  useEffect(() => {
+    const state = stateRef.current;
+    if (!state || !active || !connected) return;
+    enqueue(state, () =>
+      rpc.call("project_file_tabs_watch", { projectId: project, threadId: id }),
+    );
+  }, [active, connected, project, id, rpc]);
 
   useEffect(() => {
     if (!open || !active) return;
@@ -118,7 +153,7 @@ function Panel({ project, id }: { project: string; id: string }) {
     const removed = state.keys.filter((key) => !keys.includes(key));
     if (!added.length && !removed.length) return;
     state.keys = keys;
-    const seenAt = performance.now();
+    const base = state.version;
     enqueue(state, () =>
       rpc.call("project_file_tabs_changed", {
         projectId: project,
@@ -129,10 +164,8 @@ function Panel({ project, id }: { project: string; id: string }) {
           .filter((pane) => pane.project === project)
           .map((pane) => pane.id)
           .slice(0, 200),
-        ageMs: Math.min(
-          86_400_000,
-          Math.max(0, Math.round(performance.now() - seenAt)),
-        ),
+        base,
+        paneId: state.paneId,
       }),
     );
   }, [signature, active, project, id, rpc]);

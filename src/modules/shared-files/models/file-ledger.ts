@@ -1,47 +1,49 @@
-/** How long a close outranks tabs still saved in other chats. */
+import { setBounded } from "./bounded-map";
+
+/** How long a close keeps a file from being pulled out of chats that still save it. */
 const TTL_MS = 10 * 60_000;
+const LIMIT = 2_000;
 
 type FileState = "open" | "closed";
 
 interface Entry {
   state: FileState;
+  version: number;
   at: number;
-  threadId: string;
+  paneId: string;
 }
 
 /**
- * The last user action per file in one project. Panes report changes late and
- * out of order, so an action older than the recorded one is stale.
+ * The last user action per file in one project, ordered by a server version.
+ * A pane sends the version it knew when it saw a change. An action another pane
+ * recorded after that version is newer, however late the report arrives.
  */
-export function makeFileLedger() {
+export function makeFileLedger(now: () => number) {
+  // Starts from the clock, so versions keep growing across server restarts.
+  let version = now();
   const entries = new Map<string, Entry>();
 
-  function current(key: string, now: number): Entry | undefined {
-    const entry = entries.get(key);
-    if (entry && now - entry.at > TTL_MS) {
-      entries.delete(key);
-      return undefined;
-    }
-    return entry;
-  }
-
   return {
-    /** Records the action, or returns false when a newer one from another chat won. */
+    version: () => version,
+    tick: () => (version += 1),
+    latest: (key: string): Entry | undefined => entries.get(key),
+    /** Records the action, or returns false when another pane's newer one stands. */
     record(
       key: string,
       state: FileState,
-      at: number,
-      threadId: string,
-      now: number,
+      base: number,
+      paneId: string,
     ): boolean {
-      for (const known of Array.from(entries.keys())) current(known, now);
       const last = entries.get(key);
-      // One chat reports in order; its network delay must not reorder it.
-      if (last && last.threadId !== threadId && last.at > at) return false;
-      entries.set(key, { state, at, threadId });
+      // One pane reports in order, possibly before it learns its own last version.
+      if (last && last.paneId !== paneId && last.version > base) return false;
+      version += 1;
+      setBounded(entries, key, { state, version, at: now(), paneId }, LIMIT);
       return true;
     },
-    isClosed: (key: string, now: number) =>
-      current(key, now)?.state === "closed",
+    recentlyClosed(key: string): boolean {
+      const last = entries.get(key);
+      return last?.state === "closed" && now() - last.at <= TTL_MS;
+    },
   };
 }
