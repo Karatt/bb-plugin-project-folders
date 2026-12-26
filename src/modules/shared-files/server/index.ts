@@ -9,13 +9,44 @@ export type {
   SharedFilesThreadRow,
 } from "./repositories/thread-tabs";
 
+interface SdkLike {
+  threads: Parameters<typeof makeThreadTabsRepository>[0];
+  subscribe?(args: {
+    event: "thread:changed";
+    callback: (event: {
+      id?: string | undefined;
+      changes: readonly string[];
+    }) => void;
+  }): () => void;
+}
+
 /** Public server assembly for the module; server.ts wires only this entry point. */
-export function createSharedFilesModule(
-  threads: Parameters<typeof makeThreadTabsRepository>[0],
-) {
-  const service = makeSharedFilesService(makeThreadTabsRepository(threads));
+export function createSharedFilesModule(sdk: SdkLike) {
+  const service = makeSharedFilesService(makeThreadTabsRepository(sdk.threads));
+  let unsubscribe: (() => void) | undefined;
+  // From the first request on: with the setting off nothing listens.
+  function listen() {
+    unsubscribe ??= sdk.subscribe?.({
+      event: "thread:changed",
+      callback: ({ id, changes }) => {
+        if (!id || !changes.includes("tabs-changed")) return;
+        // Only keeps remembered revisions current; every write re-reads the tabs.
+        service.refresh(id).catch(() => undefined);
+      },
+    });
+  }
   return {
-    handlers: sharedFilesHandlers(service),
+    handlers: sharedFilesHandlers({
+      pull: (input) => {
+        listen();
+        return service.pull(input);
+      },
+      changed: (input) => {
+        listen();
+        return service.changed(input);
+      },
+    }),
     service,
+    dispose: () => unsubscribe?.(),
   };
 }

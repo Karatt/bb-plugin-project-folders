@@ -118,6 +118,7 @@ function Panel({ project, id }: { project: string; id: string }) {
     const removed = state.keys.filter((key) => !keys.includes(key));
     if (!added.length && !removed.length) return;
     state.keys = keys;
+    const seenAt = performance.now();
     enqueue(state, () =>
       rpc.call("project_file_tabs_changed", {
         projectId: project,
@@ -128,6 +129,10 @@ function Panel({ project, id }: { project: string; id: string }) {
           .filter((pane) => pane.project === project)
           .map((pane) => pane.id)
           .slice(0, 200),
+        ageMs: Math.min(
+          86_400_000,
+          Math.max(0, Math.round(performance.now() - seenAt)),
+        ),
       }),
     );
   }, [signature, active, project, id, rpc]);

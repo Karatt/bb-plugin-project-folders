@@ -4,6 +4,7 @@ import {
   identityKey,
   isShareableInEnvironment,
   mergeFileTabs,
+  removeFileTabs,
   type SharedFileTab,
 } from "./file-tabs";
 
@@ -96,7 +97,7 @@ it("refuses files whose source bb does not preserve in every action", () => {
   ).toBeNull();
 });
 
-it("keeps explicitly bound host and project attachment files", () => {
+it("keeps explicitly bound host files and leaves attachments to their chat", () => {
   const host = fileIdentity(
     {
       kind: "host-file-preview",
@@ -133,10 +134,9 @@ it("keeps explicitly bound host and project attachment files", () => {
   );
   expect(host).not.toBeNull();
   expect(storage).toBeNull();
-  expect(attachment).not.toBeNull();
+  expect(attachment).toBeNull();
   expect(isShareableInEnvironment(host!, "env-one")).toBe(true);
   expect(isShareableInEnvironment(host!, "env-two")).toBe(false);
-  expect(isShareableInEnvironment(attachment!, null)).toBe(true);
 });
 
 it("merges only files that are safe in the destination environment", () => {
@@ -152,4 +152,17 @@ it("merges only files that are safe in the destination environment", () => {
   expect(merged).toEqual([info, direct]);
   const empty = mergeFileTabs([info], [direct, sameViewer], "project", "env-one");
   expect(empty).toEqual([info, direct]);
+});
+
+it("closes only the same revision even though bb reuses the tab id", () => {
+  const working = workspace({ id: "same-id" });
+  const head = workspace({ id: "same-id", source: { kind: "head" } });
+  const keys = new Set([identityKey(fileIdentity(head, "project")!)]);
+  expect(removeFileTabs([info, working], keys, "project", "env-one")).toEqual([
+    info,
+    working,
+  ]);
+  expect(removeFileTabs([info, head], keys, "project", "env-one")).toEqual([
+    info,
+  ]);
 });

@@ -10,7 +10,6 @@ export interface SharedFileTab {
   hostId?: string | null;
   threadId?: string | null;
   path?: string;
-  name?: string;
   source?: unknown;
   paramsJson?: string | null;
   fileOpenerOwner?: unknown;
@@ -18,18 +17,13 @@ export interface SharedFileTab {
 }
 
 export interface SharedFileIdentity {
-  kind:
-    | "workspace-file-preview"
-    | "host-file-preview"
-    | "attachment-file-preview";
-  environmentId: string | null;
-  threadId: string | null;
+  kind: "workspace-file-preview" | "host-file-preview";
+  environmentId: string;
   hostId: string | null;
   projectId: string | null;
   path: string;
   sourceKind: string | null;
   sourceRef: string | null;
-  name: string | null;
 }
 
 const record = (value: unknown): Record<string, unknown> | null =>
@@ -70,13 +64,11 @@ function workspaceIdentity(input: {
   return {
     kind: "workspace-file-preview",
     environmentId,
-    threadId: null,
     hostId: null,
     projectId,
     path,
     sourceKind: source.kind,
     sourceRef: source.ref,
-    name: null,
   };
 }
 
@@ -96,34 +88,11 @@ function hostIdentity(input: {
   return {
     kind: "host-file-preview",
     environmentId,
-    threadId: null,
     hostId,
     projectId: null,
     path,
     sourceKind: null,
     sourceRef: null,
-    name: null,
-  };
-}
-
-function attachmentIdentity(
-  tab: SharedFileTab,
-  project: string,
-): SharedFileIdentity | null {
-  const projectId = text(tab.projectId);
-  const path = text(tab.path);
-  const name = text(tab.name);
-  if (projectId !== project || !path || !name) return null;
-  return {
-    kind: "attachment-file-preview",
-    environmentId: null,
-    threadId: null,
-    hostId: null,
-    projectId,
-    path,
-    sourceKind: null,
-    sourceRef: null,
-    name,
   };
 }
 
@@ -197,10 +166,9 @@ export function fileIdentity(
       // BB's classic thread view reads storage tabs from the destination
       // thread even when the copied payload names the source thread.
       return null;
-    case "attachment-file-preview":
-      return attachmentIdentity(tab, project);
     case "plugin-panel":
       return pluginIdentity(tab, project);
+    // Attachments belong to the chat they were sent in: never copied or closed.
     default:
       return null;
   }
@@ -210,25 +178,20 @@ export function identityKey(identity: SharedFileIdentity): string {
   return JSON.stringify([
     identity.kind,
     identity.environmentId,
-    identity.threadId,
     identity.hostId,
     identity.projectId,
     identity.path,
     identity.sourceKind,
     identity.sourceRef,
-    identity.name,
   ]);
 }
 
-/** Project attachments are global; workspace and host files are safe only in the same environment. */
+/** Workspace and host files are safe only in the same environment. */
 export function isShareableInEnvironment(
   identity: SharedFileIdentity,
   environmentId: string | null,
 ): boolean {
-  if (identity.kind === "attachment-file-preview") return true;
-  return (
-    identity.environmentId !== null && identity.environmentId === environmentId
-  );
+  return identity.environmentId === environmentId;
 }
 
 export function mergeFileTabs(
@@ -262,19 +225,22 @@ export function mergeFileTabs(
   return changed ? next : (tabs as SharedFileTab[]);
 }
 
+/**
+ * Matches by file identity only. BB derives a tab id from the path, so the same
+ * id can hold another revision of the file in another chat.
+ */
 export function removeFileTabs(
   tabs: readonly SharedFileTab[],
-  removal: { ids: ReadonlySet<string>; keys: ReadonlySet<string> },
+  keys: ReadonlySet<string>,
   project: string,
   environmentId: string | null,
 ): SharedFileTab[] {
   const next = tabs.filter((tab) => {
-    if (removal.ids.has(tab.id)) return false;
     const identity = fileIdentity(tab, project);
     if (!identity || !isShareableInEnvironment(identity, environmentId)) {
       return true;
     }
-    return !removal.keys.has(identityKey(identity));
+    return !keys.has(identityKey(identity));
   });
   return next.length === tabs.length ? (tabs as SharedFileTab[]) : next;
 }

@@ -3085,7 +3085,8 @@ export default async function plugin(bb: BbPluginApi) {
   } else {
     bb.onDispose(() => listCache.dispose());
   }
-  const sharedFiles = createSharedFilesModule(bb.sdk.threads);
+  const sharedFiles = createSharedFilesModule(bb.sdk);
+  bb.onDispose(sharedFiles.dispose);
   const handlers: PluginRpcHandlers<typeof rpcContract> = {
     ...sharedFiles.handlers,
     ...makeWorkingFolderHandlers(bb, connectedHost, changed),

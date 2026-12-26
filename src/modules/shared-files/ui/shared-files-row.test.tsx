@@ -107,6 +107,7 @@ it("propagates the last file close even when bb hides the panel in the same upda
         added: [],
         removed: ["a"],
         visible: [],
+        ageMs: expect.any(Number),
       },
     });
   });

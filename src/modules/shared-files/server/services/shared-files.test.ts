@@ -50,6 +50,7 @@ const info: SharedFileTab = { kind: "thread-info", id: "info" };
 function setup(input: {
   rows: SharedFilesThreadRow[];
   tabs: Record<string, SharedFileTab[]>;
+  now?: () => number;
 }) {
   const tabs = structuredClone(input.tabs);
   const revisions = new Map<string, number>();
@@ -79,7 +80,10 @@ function setup(input: {
   };
   return {
     repository,
-    service: makeSharedFilesService(repository, { sleep: async () => {} }),
+    service: makeSharedFilesService(repository, {
+      sleep: async () => {},
+      ...(input.now ? { now: input.now } : {}),
+    }),
     tabs,
     update,
   };
@@ -151,7 +155,6 @@ it("copies only tabs bb can reopen with their original source", async () => {
     "info",
     "shared",
     "host-good",
-    "attachment",
   ]);
 });
 
@@ -168,6 +171,7 @@ it("does not read or write tabs when the current chat is archived", async () => 
     added: [],
     removed: ["shared"],
     visible: [],
+    ageMs: 0,
   });
   expect(get).not.toHaveBeenCalled();
   expect(update).not.toHaveBeenCalled();
@@ -194,6 +198,7 @@ it("copies a newly opened file only to visible active panes", async () => {
     added: ["new"],
     removed: [],
     visible: ["visible", "archived"],
+    ageMs: 0,
   });
   expect(tabs.visible?.map((tab) => tab.id)).toEqual(["info", "new"]);
   expect(tabs["not-visible"]?.map((tab) => tab.id)).toEqual(["info"]);
@@ -204,17 +209,20 @@ it("closes a shared file project-wide even when its pane is no longer visible", 
   const { service, tabs } = setup({
     rows: [row("here"), row("other"), row("third")],
     tabs: {
-      here: [info],
+      here: [info, file("shared")],
       other: [info, file("shared")],
       third: [info, file("shared")],
     },
   });
+  await service.pull({ projectId: "project", threadId: "here" });
+  tabs.here = [info];
   await service.changed({
     projectId: "project",
     threadId: "here",
     added: [],
     removed: ["shared"],
     visible: [],
+    ageMs: 0,
   });
   expect(tabs.other?.map((tab) => tab.id)).toEqual(["info"]);
   expect(tabs.third?.map((tab) => tab.id)).toEqual(["info"]);
@@ -237,6 +245,7 @@ it("closes the matching native file when a viewer representation is closed", asy
     added: ["viewer"],
     removed: [],
     visible: ["other"],
+    ageMs: 0,
   });
   expect(tabs.other?.map((tab) => tab.id)).toEqual(["info", "native"]);
   tabs.here = [info];
@@ -246,6 +255,7 @@ it("closes the matching native file when a viewer representation is closed", asy
     added: [],
     removed: ["viewer"],
     visible: [],
+    ageMs: 0,
   });
   expect(tabs.other?.map((tab) => tab.id)).toEqual(["info"]);
 });
@@ -287,6 +297,7 @@ it("serializes pulls and closes so a stale pull cannot resurrect a closed tab", 
     added: [],
     removed: ["shared"],
     visible: [],
+    ageMs: 0,
   });
   releaseSourceRead();
   await Promise.all([pulling, closing]);
@@ -325,6 +336,7 @@ it("rechecks an archived destination immediately before writing", async () => {
     added: ["new"],
     removed: [],
     visible: ["target"],
+    ageMs: 0,
   });
   expect(update).not.toHaveBeenCalled();
   expect(state.target?.map((tab) => tab.id)).toEqual(["info"]);
@@ -362,7 +374,165 @@ it("retries bb revision conflicts reported by thread_tabs_conflict", async () =>
     added: ["new"],
     removed: [],
     visible: ["target"],
+    ageMs: 0,
   });
   expect(update).toHaveBeenCalledTimes(2);
   expect(state.target?.map((tab) => tab.id)).toEqual(["info", "new"]);
+});
+
+const report = (
+  threadId: string,
+  change: { added?: string[]; removed?: string[]; visible?: string[]; ageMs?: number },
+) => ({
+  projectId: "project",
+  threadId,
+  added: [],
+  removed: [],
+  visible: [],
+  ageMs: 0,
+  ...change,
+});
+const ids = (tabs: SharedFileTab[] | undefined) => tabs?.map((tab) => tab.id);
+
+it("drops a closed tab that a stale pane saves and reports again", async () => {
+  let time = 1_000_000;
+  const { service, tabs } = setup({
+    now: () => time,
+    rows: [row("here"), row("stale"), row("third")],
+    tabs: { here: [info, file("shared")], stale: [info], third: [info] },
+  });
+  await service.pull({ projectId: "project", threadId: "here" });
+  tabs.here = [info];
+  await service.changed(report("here", { removed: ["shared"] }));
+  // The other pane opened it five seconds before the close; its report is late.
+  time += 1_000;
+  tabs.stale = [info, file("shared")];
+  await service.changed(
+    report("stale", { added: ["shared"], visible: ["here", "third"], ageMs: 5_000 }),
+  );
+  expect(ids(tabs.stale)).toEqual(["info"]);
+  expect(ids(tabs.here)).toEqual(["info"]);
+  expect(ids(tabs.third)).toEqual(["info"]);
+});
+
+it("does not pull a closed file back from a chat that still saves it", async () => {
+  const { service, tabs } = setup({
+    rows: [row("here"), row("stale"), row("third")],
+    tabs: { here: [info, file("shared")], stale: [info], third: [info] },
+  });
+  await service.pull({ projectId: "project", threadId: "here" });
+  tabs.here = [info];
+  await service.changed(report("here", { removed: ["shared"] }));
+  tabs.stale = [info, file("shared")];
+  await service.pull({ projectId: "project", threadId: "third" });
+  expect(ids(tabs.third)).toEqual(["info"]);
+});
+
+it("lets another chat reopen a closed file", async () => {
+  let time = 1_000_000;
+  const { service, tabs } = setup({
+    now: () => time,
+    rows: [row("here"), row("other"), row("third")],
+    tabs: {
+      here: [info, file("shared")],
+      other: [info, file("shared")],
+      third: [info],
+    },
+  });
+  await service.pull({ projectId: "project", threadId: "here" });
+  tabs.here = [info];
+  await service.changed(report("here", { removed: ["shared"] }));
+  expect(ids(tabs.other)).toEqual(["info"]);
+  time += 1_000;
+  tabs.other = [info, file("shared")];
+  await service.changed(report("other", { added: ["shared"], visible: ["third"] }));
+  expect(ids(tabs.other)).toEqual(["info", "shared"]);
+  expect(ids(tabs.third)).toEqual(["info", "shared"]);
+  await service.pull({ projectId: "project", threadId: "here" });
+  expect(ids(tabs.here)).toEqual(["info", "shared"]);
+});
+
+it("does not take its own copies and closes for user actions", async () => {
+  let time = 1_000_000;
+  const { service, tabs } = setup({
+    now: () => time,
+    rows: [row("here"), row("other")],
+    tabs: { here: [info, file("shared")], other: [info] },
+  });
+  await service.pull({ projectId: "project", threadId: "other" });
+  await service.changed(report("other", { added: ["shared"] }));
+  // Closed before the copy's report, delivered after it: the close still wins.
+  await service.pull({ projectId: "project", threadId: "here" });
+  tabs.here = [info];
+  await service.changed(report("here", { removed: ["shared"], ageMs: 500 }));
+  expect(ids(tabs.other)).toEqual(["info"]);
+  // Reopened, then the other pane reports the close this service made there.
+  time += 1_000;
+  tabs.here = [info, file("shared")];
+  await service.changed(report("here", { added: ["shared"] }));
+  time += 1_000;
+  await service.changed(report("other", { removed: ["shared"] }));
+  expect(ids(tabs.here)).toEqual(["info", "shared"]);
+});
+
+it("keeps the working-tree tab elsewhere when its git revision is closed", async () => {
+  const head = { ...file("shared"), source: { kind: "head" } };
+  const { service, tabs } = setup({
+    rows: [row("here"), row("other"), row("same-revision")],
+    tabs: {
+      here: [info, file("shared")],
+      other: [info, file("shared")],
+      "same-revision": [info, head],
+    },
+  });
+  await service.pull({ projectId: "project", threadId: "here" });
+  tabs.here = [info, head];
+  await service.refresh("here");
+  tabs.here = [info];
+  await service.changed(report("here", { removed: ["shared"] }));
+  expect(tabs.other).toEqual([info, file("shared")]);
+  expect(tabs["same-revision"]).toEqual([info]);
+});
+
+it("keeps other chats' tabs when a chat switches viewers", async () => {
+  const { service, tabs } = setup({
+    rows: [row("here"), row("other")],
+    tabs: { here: [info, file("shared")], other: [info, file("shared")] },
+  });
+  await service.pull({ projectId: "project", threadId: "here" });
+  tabs.here = [info, sameFileViewer("viewer", "shared")];
+  await service.changed(
+    report("here", { added: ["viewer"], removed: ["shared"], visible: ["other"] }),
+  );
+  expect(ids(tabs.other)).toEqual(["info", "shared"]);
+});
+
+it("does not close anything elsewhere without a known file and revision", async () => {
+  const { service, tabs } = setup({
+    rows: [row("here"), row("other")],
+    tabs: { here: [info], other: [info, file("shared")] },
+  });
+  await service.changed(report("here", { removed: ["shared"] }));
+  expect(ids(tabs.other)).toEqual(["info", "shared"]);
+});
+
+it("leaves attachments alone when they are opened or closed", async () => {
+  const attachment: SharedFileTab = {
+    kind: "attachment-file-preview",
+    id: "attachment",
+    projectId: "project",
+    name: "spec.pdf",
+    path: "attachments/spec.pdf",
+  };
+  const { service, tabs, update } = setup({
+    rows: [row("here"), row("other")],
+    tabs: { here: [info, attachment], other: [info] },
+  });
+  await service.changed(report("here", { added: ["attachment"], visible: ["other"] }));
+  expect(ids(tabs.other)).toEqual(["info"]);
+  tabs.other = [info, attachment];
+  tabs.here = [info];
+  await service.changed(report("here", { removed: ["attachment"] }));
+  expect(ids(tabs.other)).toEqual(["info", "attachment"]);
+  expect(update).not.toHaveBeenCalled();
 });
