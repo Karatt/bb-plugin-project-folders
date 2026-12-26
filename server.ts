@@ -114,6 +114,11 @@ import {
   type ItemStyles,
 } from "./preferences";
 import {
+  CHAT_TITLES_MIGRATION,
+  chatTitlesRpc,
+  createChatTitlesModule,
+} from "./src/modules/chat-titles/server";
+import {
   cacheKeepaliveSchema,
   createCacheKeepalive,
   createSqliteKeepaliveStore,
@@ -298,6 +303,7 @@ export const rpcContract = defineRpcContract({
   },
   ...threadContextUsageRpc,
   ...threadFlagsRpc,
+  ...chatTitlesRpc,
   project_move: {
     input: z.object({
       projectId: z.string(),
@@ -969,6 +975,7 @@ export default async function plugin(bb: BbPluginApi) {
     `CREATE TABLE project_group_members (projectId TEXT PRIMARY KEY, groupId TEXT NOT NULL)`,
     `CREATE TABLE thread_flags (threadId TEXT PRIMARY KEY, flaggedAt INTEGER NOT NULL)`,
     `CREATE TABLE IF NOT EXISTS fork_group_parents(groupId TEXT PRIMARY KEY, parentId TEXT NOT NULL)`,
+    CHAT_TITLES_MIGRATION,
   ]);
   const projectGroupsRepo = createProjectGroupsRepo(db);
   const bbSectionSync = createBbSectionSync({ db, sdk: bb.sdk, log: bb.log });
@@ -2833,6 +2840,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
   const threadContextUsage = createThreadContextUsageModule(bb);
   const threadFlags = createThreadFlagsModule(db, flagsChanged);
+  const chatTitles = createChatTitlesModule(bb, db);
   const isVitest = Boolean(process.env.VITEST);
   const listCache = createTreeListCache({
     remoteTtlMs: isVitest ? 0 : 15_000,
@@ -3148,6 +3156,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     ...threadContextUsage.handlers,
     ...threadFlags.handlers,
+    ...chatTitles.handlers,
     project_move: (input) => {
       if (threadMoves.any())
         throw userError("srv_finish_chat_moves");
@@ -4858,7 +4867,8 @@ export default async function plugin(bb: BbPluginApi) {
     bb,
     db,
     isExportEnabled: () => true,
-    isExportable: (threadId) => !archives.blocked(threadId),
+    isExportable: (threadId) =>
+      !archives.blocked(threadId) && !chatTitles.isHelperId(threadId),
     hasExportDestination: async (thread) => {
       if (threadMoves.blocked(thread.id) || moves.busy(thread.projectId)) throw userError("srv_export_waiting");
       return (await exportFolder(thread, true)) !== null;
@@ -4995,12 +5005,15 @@ export default async function plugin(bb: BbPluginApi) {
     if (row.urgent) persistPendingExport(row.threadId);
     exportQueue.enqueue(row.threadId, row.urgent ? { urgent: true } : undefined);
   }
+  // A title helper is a throwaway chat: no history, snapshot or section for it.
   bb.events.on("thread.idle", ({ thread }) => {
+    if (chatTitles.isHelper(thread)) return;
     rememberThreadSnapshot(thread);
     historyExport.clearCompletedFinalize(thread.id);
     enqueueExport(thread.id);
   });
   bb.events.on("thread.archived", ({ thread }) => {
+    if (chatTitles.isHelper(thread)) return;
     rememberThreadSnapshot(thread);
     if (archives.blocked(thread.id)) return;
     db.transaction(() => {
@@ -5011,6 +5024,7 @@ export default async function plugin(bb: BbPluginApi) {
     exportQueue.enqueue(thread.id, { urgent: true });
   });
   bb.events.on("thread.created", ({ thread }) => {
+    if (chatTitles.isHelper(thread)) return;
     rememberThreadSnapshot(thread);
     historyExport.resetFinalize(thread.id);
     enqueueExport(thread.id);
@@ -5044,6 +5058,7 @@ export default async function plugin(bb: BbPluginApi) {
     void folderNotifications.syncThread(thread).catch(() => {});
   });
   bb.events.on("thread.active", ({ thread }) => {
+    if (chatTitles.isHelper(thread)) return;
     rememberThreadSnapshot(thread);
     historyExport.resetFinalize(thread.id);
     if (
@@ -5061,6 +5076,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
   });
   bb.events.on("thread.deleted", ({ thread }) => {
+    if (chatTitles.isHelper(thread)) return;
     rememberThreadSnapshot(thread);
     historyExport.clearCompletedFinalize(thread.id);
     folderNotifications.cleanupThread(thread.id);

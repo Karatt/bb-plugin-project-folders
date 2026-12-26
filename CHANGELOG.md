@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Optionally name new chats from their conversation after the first reply (**Settings → Chat names**, off by default), with BB's title service or a provider and model picked from the list. Names typed by the user stay, failed attempts stop after three tries with the reason shown, and **Restore previous name** undoes the change. The model prompt is adapted from [bb-plugin-retitle](https://github.com/chug2k/bb-plugin-retitle) by Charles Lee (MIT).
+
 ## 0.26.2 — 2026-12-26
 
 - Add a Windows drive selector to folder pickers (#44, @xsharov)
